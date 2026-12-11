@@ -1,72 +1,89 @@
+"""Seismic stress and re-annealing for THRML Ising models."""
+
+import equinox as eqx
 import jax
 import jax.numpy as jnp
-from functools import partial
+from thrml import Block, SamplingSchedule, sample_states
+from thrml.models import IsingEBM, IsingSamplingProgram
 
-# Mock import of thrml structure (to be replaced with actual thrml imports)
-# from thrml.models import IsingEBM
-# from thrml.sampling import GibbsSampler
+
+@jax.jit
+def _apply_seismic_shock(key, state, stress):
+    flips = jax.random.bernoulli(key, stress, state.shape)
+    return jnp.logical_xor(state, flips)
+
+
+@jax.jit
+def _verify_crystallization(original_state, re_annealed_state, threshold):
+    divergence = jnp.linalg.norm(
+        original_state.astype(jnp.float32) - re_annealed_state.astype(jnp.float32)
+    )
+    return divergence < threshold, divergence
+
+
+# THRML programs contain JAX arrays and Python graph topology. Filtered JIT
+# traces the arrays and keys compilation on the topology, rather than self.
+@eqx.filter_jit
+def _run_protocol(key, model, program, state, stress, threshold):
+    shake_key, anneal_key = jax.random.split(key)
+    shaken = _apply_seismic_shock(shake_key, state, stress)
+    node_indices = {node: index for index, node in enumerate(model.nodes)}
+    spec = program.gibbs_spec
+    program_nodes = [node for block in spec.free_blocks + spec.clamped_blocks for node in block]
+    if len(program_nodes) != len(node_indices) or set(program_nodes) != set(node_indices):
+        raise ValueError("sampling program must cover every model node exactly once")
+    free_state = [
+        shaken[jnp.array([node_indices[node] for node in block], dtype=jnp.int32)]
+        for block in spec.free_blocks
+    ]
+    clamped_state = [
+        state[jnp.array([node_indices[node] for node in block], dtype=jnp.int32)]
+        for block in spec.clamped_blocks
+    ]
+
+    readout = [Block(model.nodes)]
+    # With one observation THRML records the post-warmup state.
+    schedule = SamplingSchedule(n_warmup=1, n_samples=1, steps_per_sample=2)
+    samples = sample_states(anneal_key, program, schedule, free_state, clamped_state, readout)
+    settled = samples[0][-1]
+
+    invariant, divergence = _verify_crystallization(state, settled, threshold)
+    return {
+        "status": jnp.where(invariant, 1, 0),  # 1 = CRYSTALLINE, 0 = SHATTERED
+        "divergence": divergence,
+        "energy_delta": model.energy([settled], readout) - model.energy([state], readout),
+    }
+
 
 class SeismicWrapper:
-    """
-    Genesis Conductor wrapper for Thermodynamic Energy Based Models (EBMs).
-    Implements the S-ToT 'Seismic Stress' protocol on top of JAX priors.
-    """
-    def __init__(self, model, stress_factor=0.1, crystallization_threshold=1e-4):
+    """Apply independent spin flips, then compare the re-annealed Ising state."""
+
+    def __init__(self, model: IsingEBM, stress_factor=0.1, crystallization_threshold=1e-4):
+        if not 0 <= stress_factor <= 1:
+            raise ValueError("stress_factor must be a spin-flip probability between 0 and 1")
         self.model = model
         self.stress = stress_factor
         self.threshold = crystallization_threshold
 
-    @partial(jax.jit, static_argnums=(0,))
     def apply_seismic_shock(self, key, state):
-        """
-        Phase 2: Seismography.
-        Perturbs the energy state (Langevin injection) to test stability.
-        """
-        noise_key, sub_key = jax.random.split(key)
-        # Inject thermal noise (The "Shake")
-        noise = jax.random.normal(noise_key, state.shape) * self.stress
-        perturbed_state = state + noise
-        return perturbed_state
+        """Flip each spin independently with probability stress_factor."""
+        return _apply_seismic_shock(key, state, jnp.asarray(self.stress, dtype=jnp.float32))
 
-    @partial(jax.jit, static_argnums=(0,))
     def verify_crystallization(self, original_state, re_annealed_state):
+        """Compare states by the Euclidean distance between their spin values."""
+        return _verify_crystallization(original_state, re_annealed_state, jnp.asarray(self.threshold))
+
+    def run_protocol(self, key, sampler: IsingSamplingProgram, current_state):
+        """Re-anneal a flat Boolean spin vector in model.nodes order.
+
+        Pass a sampling program built for the same model. Clamped spins retain
+        their original values during both the perturbation and re-annealing.
         """
-        Phase 3: Crystallization.
-        Checks if the model returns to the invariant ground truth after shock.
-        """
-        # Calculate Hamming distance or Euclidean divergence depending on state type
-        divergence = jnp.linalg.norm(original_state - re_annealed_state)
+        state = jnp.asarray(current_state)
+        if state.shape != (len(self.model.nodes),) or state.dtype != jnp.bool_:
+            raise ValueError("current_state must be a flat Boolean spin vector in model.nodes order")
 
-        # Boolean invariance check: Did it hold the structure?
-        is_crystalline = divergence < self.threshold
-        return is_crystalline, divergence
-
-    def run_protocol(self, key, sampler, current_state):
-        """
-        Full S-ToT Loop:
-        1. Snapshot State
-        2. Apply Seismic Shock
-        3. Re-Anneal (allow physics to settle)
-        4. Verify Invariance
-        """
-        shake_key, anneal_key = jax.random.split(key)
-
-        # 1. Shock
-        shaken_state = self.apply_seismic_shock(shake_key, current_state)
-
-        # 2. Re-Anneal (Using thrml's native sampler logic)
-        # settled_state = sampler.step(anneal_key, shaken_state)
-        # (Mocking the re-anneal step for the prototype)
-        settled_state = shaken_state * 0.99 # Simulated settling
-
-        # 3. Verify
-        invariant, score = self.verify_crystallization(current_state, settled_state)
-
-        return {
-            "status": jnp.where(invariant, 1, 0), # 1 = CRYSTALLINE, 0 = SHATTERED
-            "divergence": score,
-            "energy_delta": self.model.energy(settled_state) - self.model.energy(current_state)
-        }
-
-# Metric Verification:
-# Targeting Landauer efficiency of 0.042J/op as verified in Diamond Vault logs.
+        return _run_protocol(
+            key, self.model, sampler, state,
+            jnp.asarray(self.stress, dtype=jnp.float32), jnp.asarray(self.threshold),
+        )

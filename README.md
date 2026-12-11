@@ -152,7 +152,14 @@ See [DNS_SETUP.md](./DNS_SETUP.md) and [EDGE_FALLBACK.md](./EDGE_FALLBACK.md). T
 
 ## Integration with Extropic
 
-The `thrml_seismic_bridge.py` module provides a JAX-compatible wrapper for Extropic thermodynamic EBMs.
+The `thrml_seismic_bridge.py` module applies a Bernoulli spin-flip shock and then samples a THRML Ising model with block Gibbs updates. Use `SeismicWrapper(model).run_protocol(key, program, state)` with an `IsingSamplingProgram` built for that model and a flat Boolean `state` in `model.nodes` order. Clamped spins retain their original values. The result contains `status` (1 when divergence is below the threshold), `divergence`, and `energy_delta`.
+
+The bridge was verified with Python 3.12, THRML 0.1.4, JAX 0.4.38, and Equinox 0.11.12. To reproduce the CPU checks in a virtual environment:
+
+```sh
+python -m pip install 'thrml==0.1.4' 'jax[cpu]==0.4.38' 'equinox==0.11.12'
+python -m unittest test_thrml_seismic_bridge
+```
 
 ## Citation
 
